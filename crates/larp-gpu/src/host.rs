@@ -3349,6 +3349,22 @@ struct Scratch {
     used: u64,
 }
 
+/// Start of a scratch allocation within a chunk, including any padding.
+fn scratch_offset(used: u64, len: u64, alignment: u64, size: u64) -> Option<u64> {
+    let at = used.checked_next_multiple_of(alignment)?;
+    (at.checked_add(len)? <= size).then_some(at)
+}
+
+#[test]
+fn texture_upload_starts_on_a_placement_boundary_after_constants() {
+    let alignment = u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+    assert_eq!(scratch_offset(256, 256, alignment, 768), Some(512));
+    assert_eq!(scratch_offset(256, 256, alignment, 767), None);
+    assert_eq!(scratch_offset(768, 1, alignment, 1024), None);
+    assert_eq!(scratch_offset(0, 768, alignment, 768), Some(0));
+    assert_eq!(scratch_offset(256, 256, 256, 512), Some(256));
+}
+
 // SAFETY: the chunk pointers are persistent mappings of upload buffers.
 unsafe impl Send for Scratch {}
 
@@ -11963,21 +11979,26 @@ impl HostList {
         self.deferred().ends_at_write
     }
 
-    /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
-    pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    /// Mapped staging memory for a placed texture footprint. Reuse the
+    /// list's scratch chunks for small copies; large copies and a shortage
+    /// of scratch memory can still use a dedicated upload buffer.
+    pub(crate) fn texture_upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        if size <= SCRATCH_FIRST
+            && let Some((Some((buffer, offset)), _, data)) =
+                self.scratch_at(size, u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT), true)
+        {
+            return Some((buffer.to_owned(), offset, data));
+        }
         let (buffer, data) = host.upload_buffer(Pool::Upload, size)?;
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
-        Some((buffer, data))
+        Some((buffer, 0, data))
     }
 
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        self.scratch_at(len, false).map(|(_, gpu, data)| (gpu, data))
+        self.scratch_at(len, 256, false).map(|(_, gpu, data)| (gpu, data))
     }
 
     /// As [`Self::scratch`], for a view of the bytes: the buffer they are
@@ -11993,7 +12014,7 @@ impl HostList {
     /// takes a count of its own (`InterfaceRef::to_owned`).
     #[allow(clippy::type_complexity)]
     pub(crate) fn scratch_view(&self, len: u64) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
-        let (place, gpu, data) = self.scratch_at(len, true)?;
+        let (place, gpu, data) = self.scratch_at(len, 256, true)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, gpu, data))
     }
@@ -12001,7 +12022,7 @@ impl HostList {
     /// [`Self::scratch`]; with `place`, also the buffer, lent as
     /// [`Self::scratch_view`] says, and the offset in it.
     #[allow(clippy::type_complexity)]
-    fn scratch_at(&self, len: u64, place: bool) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
+    fn scratch_at(&self, len: u64, alignment: u64, place: bool) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
         // SAFETY: a buffer the list holds until its reset or release, which
         // a recording call that borrows the list does not see happen
         // ([`Self::scratch_view`]).
@@ -12022,7 +12043,7 @@ impl HostList {
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
-        while s.current < s.chunks.len() && s.used + len > s.chunks[s.current].1 {
+        while s.current < s.chunks.len() && scratch_offset(s.used, len, alignment, s.chunks[s.current].1).is_none() {
             (s.current, s.used) = (s.current + 1, 0);
         }
         if s.current == s.chunks.len() {
@@ -12036,8 +12057,8 @@ impl HostList {
             s.used = 0;
         }
         let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
-        let at = s.used;
-        s.used += len;
+        let at = scratch_offset(s.used, len, alignment, s.chunks[s.current].1)?;
+        s.used = at + len;
         let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
         Some((place, gpu + at, (data + at as usize) as *mut u8))
     }
@@ -13458,6 +13479,8 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    xess: Option<crate::xessfg::Context>,
+    xess_selected: bool,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -14795,29 +14818,32 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
-        // The window the swap chain was made for can be destroyed after it
-        // (#1325: the title's first window went at frame 3 and another took
-        // its place). Presents to a dead window show nothing, so the visible
-        // one stayed white: make the swap chain again for the current window.
-        if let Some(p) = presenter.as_ref()
-            && !window_alive(p.hwnd)
-        {
-            tracing::warn!(
-                hwnd = format_args!("{:p}", p.hwnd.0),
-                frame,
-                "swap chain: its window was destroyed; making it again for the title's current window"
-            );
-            // As before a resize: nothing of ours still holds a back buffer.
-            settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
-            crate::slfg::resizing();
-            // Not the window shown in any more: until a swap chain is made
-            // for another, the helpers that read it find none.
-            SHOWN_IN.store(0, Ordering::Release);
-            *presenter = None;
+        let xess_selected = crate::xessfg::requested() && crate::dlssfg::xess_selected();
+        if let Some(p) = presenter.as_ref() {
+            let dead = !window_alive(p.hwnd);
+            if dead || p.xess_selected != xess_selected
+                || p.xess.as_ref().is_some_and(|xess| xess.correct_flags())
+            {
+                if dead {
+                    tracing::warn!(
+                        hwnd = format_args!("{:p}", p.hwnd.0),
+                        frame,
+                        "swap chain: its window was destroyed; making it again for the title's current window"
+                    );
+                }
+                settle_now(WHY_SYNC);
+                crate::dlssfg::release_swap_chain();
+                crate::slfg::resizing();
+                if let Some(xess) = presenter.as_mut().and_then(|p| p.xess.as_mut()) {
+                    xess.reset();
+                }
+                SHOWN_IN.store(0, Ordering::Release);
+                drop(presenter.take());
+                crate::slfg::swap_chain_released();
+            }
         }
         if presenter.is_none() {
-            *presenter = match self.presenter(width, height, format) {
+            *presenter = match self.presenter(width, height, format, xess_selected) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "swap chain: not made");
@@ -14831,6 +14857,9 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            if let Some(xess) = &mut p.xess {
+                xess.reset();
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -14862,7 +14891,7 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
-        if !streamline
+        if !streamline && p.xess.is_none()
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
             p.meter.frame(p.hwnd);
@@ -14951,6 +14980,9 @@ impl Host {
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+            if let Some(xess) = &mut p.xess {
+                xess.before_present(list, !read_now && format != DXGI_FORMAT_R16G16B16A16_FLOAT && crate::dlssfg::asked_count() != 0);
+            }
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {
@@ -14979,7 +15011,15 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                if let Some(xess) = &p.xess {
+                    xess.present_begin();
+                }
+                let started = p.xess.as_ref().map(|_| std::time::Instant::now());
+                let result = p.swap_chain.Present(0, present_flags());
+                if let (Some(xess), Some(started)) = (&mut p.xess, started) {
+                    xess.after_present(result.0 == 0, started.elapsed());
+                }
+                presented(result);
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -15000,6 +15040,7 @@ impl Host {
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
+        xess_selected: bool,
     ) -> windows::core::Result<Presenter> {
         let hwnd = match title_window() {
             Some(hwnd) => hwnd,
@@ -15067,10 +15108,20 @@ impl Host {
             };
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
-            let swap_chain = match proxied {
+            let xess = if xess_selected {
+                crate::xessfg::create(&self.device, &self.queues[crate::queues::GRAPHICS], &factory, hwnd, &desc)
+                    .inspect_err(|why| tracing::warn!(%why, "XeSS-FG unavailable; using Larp's normal swap chain"))
+                    .ok()
+            } else {
+                None
+            };
+            let (swap_chain, xess) = if let Some((chain, context)) = xess {
+                (chain, Some(context))
+            } else {
+                let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                    proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+                });
+                (match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::slfg::swap_chain_made(true, None);
                     swap_chain
@@ -15084,7 +15135,7 @@ impl Host {
                 None => factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
-            };
+            }, None) };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
@@ -15134,6 +15185,8 @@ impl Host {
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                xess,
+                xess_selected,
                 width,
                 height,
                 format,

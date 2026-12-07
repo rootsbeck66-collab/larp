@@ -1389,13 +1389,13 @@ extern "system" fn copy_texture_region(
             };
             placed
         } else {
-            let Some((buffer, staging)) = list.upload(host, bytes) else {
+            let Some((buffer, offset, staging)) = list.texture_upload(host, bytes) else {
                 return;
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
             list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
-            (buffer, 0)
+            (buffer, offset)
         };
         from.resource = buffer.as_raw().cast_const().cast();
         from.footprint.offset = offset;

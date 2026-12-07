@@ -180,7 +180,7 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
-/// 4 DittoSR, 0 the default.
+/// 4 DittoSR, 5 XeSS, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the raw hardware/driver most frames
@@ -260,17 +260,21 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 XeSS; `None`: the
 /// default, DLSS where it can generate, else FSR), from any thread at any
 /// time; taken at the title's next present.
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=4)) => n,
+            Some(n @ (1..=5)) => n,
             _ => 0,
         },
         Relaxed,
     );
+}
+
+pub(crate) fn xess_selected() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == 5
 }
 
 /// For the settings menu: how frame generation stands against what was
@@ -279,6 +283,15 @@ pub fn status() -> String {
     let asked = asked();
     if asked == 0 {
         return String::new();
+    }
+    if xess_selected() {
+        let key = match crate::xessfg::shown() {
+            Some(2) => "status.fg_xess_active",
+            Some(_) => "status.fg_xess_ready",
+            None if crate::xessfg::requested() => "status.fg_xess_waiting",
+            None => "status.fg_xess_disabled",
+        };
+        return larp_core::i18n::text(key).to_owned();
     }
     if let Some(said) = crate::slfg::status() {
         return said;
@@ -333,6 +346,9 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
+    if xess_selected() && crate::xessfg::requested() {
+        return (generator, 0);
+    }
     match offered_by(generator) {
         Ok(most) if can(generator) => (generator, asked().min(most)),
         _ => (generator, 0),
@@ -892,7 +908,11 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    let xess = crate::xessfg::requested();
+    if xess {
+        crate::xessfg::note_flags(d.depth_inverted, d.vectors_jittered);
+    }
+    if generated_each() == 0 && !(asked() != 0 && (crate::slfg::live() || crate::xessfg::shown().is_some())) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -2366,6 +2386,20 @@ pub(crate) fn before_resize() {
     p.wait();
 }
 
+/// Releases the native generator's swap chain reference before changing
+/// presentation backends. Resizing alone keeps that reference for reuse.
+pub(crate) fn release_swap_chain() {
+    let mut presenting = held(&PRESENTING);
+    if let Some(mut p) = presenting.take() {
+        DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+        p.waiting.clear();
+        p.wait();
+        forget_inputs();
+    }
+    GENERATED_EACH.store(0, Relaxed);
+    RUNNING.store(0, Relaxed);
+}
+
 /// Whether the steps between shown pictures start when the card has made
 /// the first generated one (`LARP_FG_PACE_MADE`, on unless `0`) or at the
 /// title's present, as before.
@@ -2607,6 +2641,23 @@ pub(crate) fn for_streamline() -> Option<ForStreamline> {
 }
 
 impl ForStreamline {
+    pub(crate) fn xess_flags(&self) -> u32 {
+        u32::from(self.depth_inverted) | (u32::from(self.vectors_jittered) << 4)
+    }
+
+    pub(crate) fn xess_constants(&self, reset: bool) -> crate::xessfg::Constants {
+        crate::xessfg::Constants {
+            view: single(&self.view.from_world),
+            projection: single(&self.view.to_clip),
+            jitter: self.jitter,
+            motion_scale: self.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
+            reset: u32::from(reset || self.reset),
+            // XeSS accepts zero when the renderer's frame time is unknown.
+            // A wall-clock interval between presents includes XeSS's own wait.
+            frame_ms: 0.0,
+        }
+    }
+
     /// Streamline's common constants of the frame. As Darner gives them
     /// (which shows generated frames under Proton): the jitter in render
     /// pixels as the title's upscaler takes it, and the motion vector scale

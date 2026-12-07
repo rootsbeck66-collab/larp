@@ -105,7 +105,7 @@ pub fn prefer() {
     PREFERRED.store(true, Release);
 }
 
-struct Library(windows_sys::Win32::Foundation::HMODULE);
+pub(crate) struct Library(pub(crate) windows_sys::Win32::Foundation::HMODULE);
 
 impl Drop for Library {
     fn drop(&mut self) {
@@ -411,7 +411,7 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     }
 }
 
-fn wide(path: &Path) -> Vec<u16> {
+pub(crate) fn wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().chain([0]).collect()
 }
@@ -451,6 +451,10 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 /// The interposer is NVIDIA's, by its Authenticode signature.
 fn verify_signature(path: &Path) -> Result<(), String> {
+    verify_sdk_signature(path).map_err(|why| format!("{why}; LARP_STREAMLINE_VERIFY=0 skips the check"))
+}
+
+pub(crate) fn verify_sdk_signature(path: &Path) -> Result<(), String> {
     use windows_sys::Win32::Security::WinTrust::*;
     let file = wide(path);
     let mut info = WINTRUST_FILE_INFO {
@@ -479,7 +483,7 @@ fn verify_signature(path: &Path) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "{} is not validly signed ({:#x}; LARP_STREAMLINE_VERIFY=0 skips the check)",
+            "{} is not validly signed ({:#x})",
             path.display(),
             code as u32
         ))
@@ -658,6 +662,10 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
             "Streamline: the swap chain could not be made through the proxy; made as before, frame generation off"
         );
     }
+}
+
+pub(crate) fn swap_chain_released() {
+    SWAP_CHAIN_PROXIED.store(false, Release);
 }
 
 fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
